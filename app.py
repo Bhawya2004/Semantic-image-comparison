@@ -14,7 +14,61 @@ from db_handler import ChromaDBHandler
 # 1. Configuration & Setup
 UPLOAD_DIR = "./stored_images"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-SIMILARITY_THRESHOLD = 0.25  # Hardcoded backend similarity threshold (25%) for strict matching
+
+def get_dynamic_threshold(matches: list[dict]) -> float:
+    """
+    Calculates a dynamic threshold based on the similarity scores of all matches
+    using Otsu's method / 1D K-Means clustering specifically calibrated for CLIP.
+    """
+    if not matches:
+        return 0.22
+        
+    scores = [m["similarity"] for m in matches]
+    max_score = max(scores)
+    min_score = min(scores)
+    
+    # 1. Absolute Exclude Floor: If the best match is extremely low, nothing matches
+    if max_score < 0.18:
+        return 0.25  # High threshold to filter out everything
+        
+    # 2. Keep-All Rule: If even the worst match is a highly confident match (>= 0.21),
+    # then the entire database is related. Show everything.
+    if min_score >= 0.21:
+        return 0.18
+        
+    # 3. Small Range Rule: If all scores are clustered very tightly (range < 0.05)
+    if max_score - min_score < 0.05:
+        return 0.18 if max_score >= 0.21 else 0.25
+        
+    # 4. 1D K-Means / Otsu's Split: Find the split that maximizes inter-class variance
+    sorted_scores = sorted(scores, reverse=True)
+    best_threshold = 0.20
+    max_variance = -1
+    
+    for i in range(1, len(sorted_scores)):
+        left = sorted_scores[:i]
+        right = sorted_scores[i:]
+        
+        w_l = len(left) / len(sorted_scores)
+        w_r = len(right) / len(sorted_scores)
+        
+        mean_l = sum(left) / len(left)
+        mean_r = sum(right) / len(right)
+        
+        variance = w_l * w_r * ((mean_l - mean_r) ** 2)
+        if variance > max_variance:
+            max_variance = variance
+            best_threshold = (left[-1] + right[0]) / 2
+            
+    # Enforce CLIP bounds for maximum safety and recall:
+    # - Threshold must not be lower than the absolute floor (0.18)
+    best_threshold = max(0.18, best_threshold)
+    # - Threshold must allow reasonable deviation from the highest match (cap it)
+    best_threshold = min(best_threshold, max_score - 0.04)
+    # - Re-apply floor after capping
+    best_threshold = max(0.18, best_threshold)
+    
+    return best_threshold
 
 
 # Define custom styling for a premium glassmorphic dark theme
@@ -189,14 +243,17 @@ def search_query(query):
         if not matches:
             return [], f"No matching images found for '{query}'."
             
-        # Filter matches based on hardcoded similarity threshold
-        filtered_matches = [m for m in matches if m["similarity"] >= SIMILARITY_THRESHOLD]
+        # Compute the dynamic threshold for this specific search query
+        dynamic_threshold = get_dynamic_threshold(matches)
+        
+        # Filter matches based on the dynamic threshold
+        filtered_matches = [m for m in matches if m["similarity"] >= dynamic_threshold]
         
         if not filtered_matches:
-            return [], f"ℹ️ No images matching '{query}' found in the database above the similarity threshold."
+            return [], f"ℹ️ No images matching '{query}' found in the database above the calculated similarity threshold ({dynamic_threshold * 100:.1f}%)."
             
         gallery_results = []
-        status_msg = f"🔍 Found {len(filtered_matches)} matching image(s) for '{query}' (Similarity >= {SIMILARITY_THRESHOLD * 100:.0f}%):\n"
+        status_msg = f"🔍 Found {len(filtered_matches)} matching image(s) for '{query}' (Dynamic Threshold: {dynamic_threshold * 100:.1f}%):\n"
         
         for idx, match in enumerate(filtered_matches):
             fp = match["filepath"]
